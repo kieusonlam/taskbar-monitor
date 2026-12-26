@@ -9,7 +9,10 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ,
+    RRF_RT_REG_SZ,
+};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 pub const HISTORY_LEN: usize = 60;
@@ -30,6 +33,10 @@ fn push(r: &mut Ring, v: f32) {
 #[derive(Clone, Default)]
 pub struct GpuStat {
     pub name: String,
+    /// Stable hardware identity ("PCI:vvvv-dddd-ssss" from the adapter's PCI IDs), computed once
+    /// at enumeration. `None` for adapters whose IDs are unavailable. Used to pin a chosen adapter
+    /// across restarts (LUIDs are not persistent).
+    pub identity: Option<String>,
     pub util: f32,
     /// (index into ENGINE_LABELS, %), only engine types this adapter has reported
     pub engines: Vec<(usize, f32)>,
@@ -58,7 +65,8 @@ pub struct Snapshot {
     pub handles: u32,
     pub uptime_s: u64,
     pub gpus: Vec<GpuStat>,
-    /// Adapter shown on the taskbar bar: the one with the most dedicated VRAM
+    /// Adapter shown on the taskbar bar: a persisted manual choice when it still resolves,
+    /// otherwise the one with the most dedicated VRAM (v0.2.4 behaviour).
     pub main_gpu: Option<usize>,
 }
 
@@ -82,10 +90,296 @@ fn pct(used: u64, total: u64) -> f32 {
 
 struct Adapter {
     name: String,
+    /// Stable hardware identity ("PCI:vvvv-dddd-ssss"), computed once at enumeration.
+    identity: Option<String>,
     /// "0x00000000_0x0000d1e3", matches PDH instance names
     luid: String,
     vram_total: u64,
     seen_engines: [bool; ENGINE_LABELS.len()],
+}
+
+/// Which adapter the bar follows. `Auto` = largest dedicated VRAM (v0.2.4 behaviour); a stable
+/// hardware identity pins one specific adapter across restarts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuChoice {
+    Auto,
+    Identity(String),
+}
+
+const SETTINGS_KEY: PCWSTR = w!("Software\\TaskbarMonitor");
+const GPU_VALUE: PCWSTR = w!("GpuChoice");
+
+/// The persisted choice lives in HKCU\Software\TaskbarMonitor as `GpuChoice`: absent or empty =
+/// Auto (same pattern as the `Language` value); otherwise the adapter identity string.
+pub fn read_gpu_choice() -> GpuChoice {
+    read_gpu_choice_from(SETTINGS_KEY)
+}
+
+/// Same as [`read_gpu_choice`] but reads from an arbitrary key path — lets tests round-trip
+/// through a scratch subkey without touching the real user preferences.
+fn read_gpu_choice_from(key: PCWSTR) -> GpuChoice {
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            GPU_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut size),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        return GpuChoice::Auto;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    match String::from_utf16_lossy(&buf[..len]).trim() {
+        "" => GpuChoice::Auto,
+        id => GpuChoice::Identity(id.to_string()),
+    }
+}
+
+pub fn write_gpu_choice(choice: &GpuChoice) {
+    write_gpu_choice_to(SETTINGS_KEY, choice)
+}
+
+/// Same as [`write_gpu_choice`] but writes under an arbitrary key path — used by tests to keep the
+/// real user preferences untouched.
+fn write_gpu_choice_to(key: PCWSTR, choice: &GpuChoice) {
+    unsafe {
+        match choice {
+            // Auto is the default: keep the value absent, like Language.
+            GpuChoice::Auto => {
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, GPU_VALUE);
+            }
+            GpuChoice::Identity(id) => {
+                let v: Vec<u16> = id.encode_utf16().chain([0]).collect();
+                let _ = RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key,
+                    GPU_VALUE,
+                    REG_SZ.0,
+                    Some(v.as_ptr() as _),
+                    (v.len() * 2) as u32,
+                );
+            }
+        }
+    }
+}
+
+/// Stable hardware identity from an adapter's PCI IDs (vendor/device/subsystem), e.g.
+/// "PCI:1002-744c-1002". LUIDs change across reboots, so the menu persists this instead.
+fn pci_identity(vendor: u32, device: u32, subsystem: u32) -> String {
+    format!(
+        "PCI:{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
+        vendor & 0xff,
+        vendor >> 8,
+        device & 0xff,
+        device >> 8,
+        subsystem & 0xffff,
+        subsystem >> 16
+    )
+}
+
+/// True when an adapter is actually doing work (VRAM in use or GPU activity). Used to break ties
+/// between identical adapters — e.g. two RX 9070 XT where only one drives a display, so the idle
+/// twin would otherwise report 0 % forever.
+fn is_active(g: &GpuStat) -> bool {
+    g.vram_used > 0 || g.util > 0.0
+}
+
+/// Resolve a persisted choice to an adapter index. Returns `None` only when the chosen adapter is
+/// gone (caller falls back to Auto). When two identical cards share one identity string, the busy
+/// one wins so a manual pick still lands on the adapter doing the work; with both idle, the first
+/// hit — deterministic either way.
+pub fn resolve_choice(gpus: &[GpuStat], choice: &GpuChoice) -> Option<usize> {
+    match choice {
+        GpuChoice::Auto => None,
+        GpuChoice::Identity(id) => {
+            let hits: Vec<usize> = gpus
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.identity.as_deref() == Some(id.as_str()))
+                .map(|(i, _)| i)
+                .collect();
+            hits.iter().copied().find(|&i| is_active(&gpus[i])).or_else(|| hits.first().copied())
+        }
+    }
+}
+
+/// Auto = largest dedicated VRAM (v0.2.4 behaviour). On a tie between identical cards, prefer the
+/// one with VRAM in use, so the bar never sits on an idle adapter reporting 0 %.
+fn auto_select(gpus: &[GpuStat]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, g) in gpus.iter().enumerate() {
+        let better = match best {
+            None => true,
+            Some(b) if g.vram_total != gpus[b].vram_total => g.vram_total > gpus[b].vram_total,
+            Some(_) => is_active(g) && !is_active(&gpus[best.unwrap()]),
+        };
+        if better {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// The index of the adapter shown on the taskbar bar. A persisted manual choice wins; when it is
+/// gone, fall back to Auto = largest dedicated VRAM (v0.2.4 behaviour). GPU% and VRAM% both come
+/// from this one adapter (same GpuStat), so they can never disagree.
+fn select_main_gpu(gpus: &[GpuStat], choice: &GpuChoice) -> Option<usize> {
+    resolve_choice(gpus, choice).or_else(|| auto_select(gpus))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::System::Registry::RegDeleteKeyW;
+
+    /// A scratch subkey unique to this test invocation — `Tests\<tag>-<pid>-<millis>-<counter>` —
+    /// so tests running in parallel never share state and repeated runs leave nothing behind.
+    /// The key is created implicitly by [`write_gpu_choice_to`] (`RegSetKeyValueW` creates missing
+    /// subkeys); the Drop guard deletes it again even if the test panics first.
+    struct TempKey(Vec<u16>);
+
+    impl TempKey {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let mut wide: Vec<u16> = format!(
+                "Software\\TaskbarMonitor\\Tests\\{tag}-{}-{millis}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+            .encode_utf16()
+            .collect();
+            wide.push(0);
+            Self(wide)
+        }
+
+        fn key(&self) -> PCWSTR {
+            // PCWSTR's inner pointer is public in windows-rs 0.62; no `from_raw` needed.
+            PCWSTR(self.0.as_ptr())
+        }
+    }
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            // Fallback cleanup: the scratch key has no subkeys of its own, so RegDeleteKeyW removes
+            // it in one call. Idempotent — a second delete just returns ERROR_FILE_NOT_FOUND.
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, self.key());
+            }
+        }
+    }
+
+    fn gpu(name: &str, vram_total: u64) -> GpuStat {
+        GpuStat { name: name.to_string(), vram_total, ..Default::default() }
+    }
+
+    /// A `GpuStat` with an explicit stable identity, so tests don't depend on live DXGI state.
+    fn gpu_id(name: &str, vram_total: u64, id: &str) -> GpuStat {
+        GpuStat { name: name.to_string(), identity: Some(id.to_string()), vram_total, ..Default::default() }
+    }
+
+    #[test]
+    fn auto_picks_largest_vram() {
+        let gpus = vec![gpu("iGPU", 0), gpu("RX 9070 XT", 16 << 30), gpu("old Radeon", 4 << 30)];
+        assert_eq!(select_main_gpu(&gpus, &GpuChoice::Auto), Some(1));
+    }
+
+    #[test]
+    fn auto_on_empty_list_is_none() {
+        assert_eq!(select_main_gpu(&[], &GpuChoice::Auto), None);
+    }
+
+    #[test]
+    fn identity_wins_over_vram() {
+        let gpus = vec![gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-744c-1002"), gpu_id("iGPU", 0, "PCI:8086-4c90-8086")];
+        // The persisted identity pins index 1 even though its VRAM is smaller.
+        assert_eq!(select_main_gpu(&gpus, &GpuChoice::Identity("PCI:8086-4c90-8086".into())), Some(1));
+    }
+
+    #[test]
+    fn missing_adapter_falls_back_to_auto() {
+        let gpus = vec![gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-744c-1002"), gpu_id("iGPU", 0, "PCI:8086-4c90-8086")];
+        // Identity that matches nothing (adapter unplugged / driver changed IDs).
+        assert_eq!(select_main_gpu(&gpus, &GpuChoice::Identity("PCI:dead-beef-cafe".into())), Some(0));
+    }
+
+    #[test]
+    fn ambiguous_identity_resolves_to_the_busy_card() {
+        // Two identical cards share one identity string; the choice lands on the one with VRAM in use.
+        let busy = GpuStat { name: "RX 9070 XT".into(), identity: Some("PCI:1002-7550".into()), vram_total: 16 << 30, vram_used: 13 << 30, ..Default::default() };
+        let idle = gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-7550");
+        // Idle listed first on purpose: activity must win over enumeration order.
+        assert_eq!(resolve_choice(&[idle.clone(), busy.clone()], &GpuChoice::Identity("PCI:1002-7550".into())), Some(1));
+    }
+
+    #[test]
+    fn ambiguous_identity_both_idle_picks_first() {
+        // No activity anywhere → deterministic first hit.
+        let a = gpu_id("RX 9070 XT", 8 << 30, "PCI:1002-744c-1002");
+        let b = gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-744c-1002");
+        assert_eq!(resolve_choice(&[a, b], &GpuChoice::Identity("PCI:1002-744c-1002".into())), Some(0));
+    }
+
+    #[test]
+    fn two_identical_cards_auto_picks_the_busy_one() {
+        // Synthetic regression fixture with two entries sharing one PCI identity and VRAM size,
+        // plus an iGPU. Auto must prefer the active entry over an idle equal-capacity entry.
+        let busy = GpuStat { name: "Discrete GPU".into(), identity: Some("PCI:test-discrete".into()), vram_total: 16 << 30, vram_used: 13 << 30, ..Default::default() };
+        let igpu = gpu_id("Integrated GPU", 128 << 20, "PCI:test-integrated");
+        let idle = gpu_id("Discrete GPU", 16 << 30, "PCI:test-discrete");
+        let gpus = vec![busy, igpu, idle];
+        assert_eq!(select_main_gpu(&gpus, &GpuChoice::Auto), Some(0));
+    }
+
+    #[test]
+    fn auto_tie_both_idle_keeps_first() {
+        // Identical VRAM and no activity → deterministic first hit (not the last maximum).
+        let a = gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-7550");
+        let b = gpu_id("RX 9070 XT", 16 << 30, "PCI:1002-7550");
+        assert_eq!(select_main_gpu(&[a, b], &GpuChoice::Auto), Some(0));
+    }
+
+    #[test]
+    fn round_trip_persistence() {
+        // write then read must return the same choice (registry-backed; runs on Windows only).
+        // Each invocation gets its own scratch subkey (TempKey), so parallel tests never share
+        // state and repeated runs leave nothing behind. The real preferences stay untouched.
+        let key = TempKey::new("round-trip");
+        assert_eq!(read_gpu_choice_from(key.key()), GpuChoice::Auto, "fresh scratch key reads as Auto");
+
+        let id = GpuChoice::Identity("PCI:1002-744c-1002".into());
+        write_gpu_choice_to(key.key(), &id);
+        assert_eq!(read_gpu_choice_from(key.key()), id);
+
+        // A pin that no longer matches any adapter must degrade to Auto, not panic.
+        write_gpu_choice_to(key.key(), &GpuChoice::Identity("PCI:dead-beef-cafe".into()));
+        assert_eq!(read_gpu_choice_from(key.key()), GpuChoice::Identity("PCI:dead-beef-cafe".into()));
+
+        // Back to Auto: the value is deleted, not stored as "auto".
+        write_gpu_choice_to(key.key(), &GpuChoice::Auto);
+        assert_eq!(read_gpu_choice_from(key.key()), GpuChoice::Auto);
+    }
+
+    #[test]
+    fn real_preferences_untouched_by_tests() {
+        // The suite must not clobber the user's live choice: whatever it is now, reading it after a
+        // scratch round-trip returns the same value (scratch key never leaks into SETTINGS_KEY).
+        let before = read_gpu_choice();
+        let key = TempKey::new("real-prefs");
+        write_gpu_choice_to(key.key(), &GpuChoice::Identity("PCI:test".into()));
+        assert_eq!(read_gpu_choice_from(key.key()), GpuChoice::Identity("PCI:test".into()));
+        assert_eq!(read_gpu_choice(), before);
+    }
 }
 
 pub struct Monitor {
@@ -170,6 +464,7 @@ impl Monitor {
             .iter()
             .map(|a| GpuStat {
                 name: a.name.clone(),
+                identity: a.identity.clone(),
                 vram_total: a.vram_total,
                 ..Default::default()
             })
@@ -224,7 +519,7 @@ impl Monitor {
                 }
             });
         }
-        s.main_gpu = (0..gpus.len()).max_by_key(|&i| gpus[i].vram_total);
+        s.main_gpu = select_main_gpu(&gpus, &read_gpu_choice());
         s.gpus = gpus;
 
         push(&mut self.cpu_hist, s.cpu);
@@ -301,7 +596,7 @@ impl Pdh {
     fn value(&self, c: PDH_HCOUNTER) -> Option<f64> {
         let mut v = PDH_FMT_COUNTERVALUE::default();
         let st = unsafe { PdhGetFormattedCounterValue(c, FMT, None, &mut v) };
-        (st == 0 && v.CStatus <= 1).then(|| unsafe { v.Anonymous.doubleValue })
+        (st == 0 && v.CStatus <= 1).then_some(unsafe { v.Anonymous.doubleValue })
     }
 
     /// Call `f(instance name, value)` for each instance of a wildcard counter.
@@ -360,6 +655,7 @@ fn enum_adapters() -> Vec<Adapter> {
         let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
         out.push(Adapter {
             name: String::from_utf16_lossy(&d.Description[..len]).trim().to_string(),
+            identity: Some(pci_identity(d.VendorId, d.DeviceId, d.SubSysId)),
             luid,
             vram_total: d.DedicatedVideoMemory as u64,
             seen_engines: Default::default(),

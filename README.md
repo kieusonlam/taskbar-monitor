@@ -12,6 +12,7 @@ Shows CPU, GPU, VRAM and RAM usage right on the Windows taskbar. Click it for de
 - **Same numbers as Task Manager**: CPU and GPU come from Performance Counters (PDH). Works with NVIDIA, AMD and Intel graphics, including multi-GPU laptops.
 - **Detail panel**: per-thread CPU load, clock speed, RAM and commit charge, 3D / Copy / Video load per GPU, VRAM, and 60-second history graphs.
 - Choose which metrics appear on the bar (CPU, GPU, VRAM, RAM) from the right-click menu. CPU, GPU and RAM are shown by default.
+- **Monitored GPU**: pick which graphics card the bar follows — Automatic (largest dedicated VRAM), or any adapter found in the system. The choice is remembered across restarts; if a picked card disappears, the bar falls back to Automatic.
 - Place the bar next to the notification area (default) or at the left edge of the taskbar, which is empty when the taskbar icons are centered.
 - Values ≥ 60% turn yellow, ≥ 85% turn red.
 - Hides automatically while a game or video is fullscreen.
@@ -41,7 +42,7 @@ The exe is not code-signed yet, so SmartScreen may warn on first run: click **Mo
 |---|---|
 | Left-click the bar | Open / close the detail panel |
 | Esc or click elsewhere | Close the detail panel |
-| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, position, start with Windows, language, exit |
+| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, position, start with Windows, language, monitored GPU (Automatic or one adapter), exit |
 
 ![Right-click menu](docs/menu.png)
 

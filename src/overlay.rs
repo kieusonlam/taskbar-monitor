@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gdi::{px, rgb, round_corners, Canvas, Font};
 use crate::i18n::{self, Choice};
+use crate::metrics::{self, GpuChoice};
 use crate::package::packaged;
 use crate::{autostart, popup, update, with_monitor};
 
@@ -70,6 +71,8 @@ const LABELS: [&str; 4] = ["CPU", "GPU", "VRAM", "RAM"];
 const ID_SHOW: usize = 120; // + index into LABELS
 const ID_POS_RIGHT: usize = 130;
 const ID_POS_LEFT: usize = 131;
+/// `ID_GPU_AUTO` is the "Automatic" entry of the GPU submenu; per-adapter entries follow it.
+const ID_GPU_AUTO: usize = 140; // + index into the live adapter list
 
 /// Which metrics are on the bar, one bit per entry of LABELS. Stored in
 /// HKCU\Software\TaskbarMonitor\Metrics; defaults to CPU, GPU and RAM.
@@ -569,6 +572,23 @@ unsafe fn context_menu(hwnd: HWND) {
         item(sub, MF_STRING | check(current == Choice::Vi), ID_LANG_VI, "Tiếng Việt");
         item(menu, MF_POPUP, sub.0 as usize, tr!("Language", "Ngôn ngữ"));
     }
+    if let Ok(sub) = CreatePopupMenu() {
+        // Which adapter the bar follows. The check state comes from the persisted choice; per-adapter
+        // entries are built from the live GPU list so they always match what the popup shows. The
+        // check mark goes on the entry the choice actually resolves to — with two identical cards
+        // sharing one identity string, exactly one entry is checked, never both.
+        let current = metrics::read_gpu_choice();
+        item(sub, MF_STRING | check(current == GpuChoice::Auto), ID_GPU_AUTO, tr!("Automatic (most VRAM)", "Tự động (VRAM lớn nhất)"));
+        if let Some((names, resolved)) = with_monitor(|m| {
+            let names = m.snap.gpus.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+            (names, metrics::resolve_choice(&m.snap.gpus, &current))
+        }) {
+            for (i, name) in names.iter().enumerate() {
+                item(sub, MF_STRING | check(resolved == Some(i)), ID_GPU_AUTO + 1 + i, &format!("GPU {} — {}", i, name));
+            }
+        }
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Monitored GPU", "GPU được giám sát"));
+    }
     item(menu, MF_SEPARATOR, 0, "");
     item(menu, MF_STRING, ID_EXIT, tr!("Exit", "Thoát"));
     let mut pt = POINT::default();
@@ -618,6 +638,18 @@ unsafe fn context_menu(hwnd: HWND) {
                 ID_LANG_VI => Choice::Vi,
                 _ => Choice::Auto,
             });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        id if id >= ID_GPU_AUTO => {
+            // Persist the choice (Auto deletes the value, like Language) and repaint right away;
+            // the next tick picks it up too.
+            let choice = if id == ID_GPU_AUTO {
+                GpuChoice::Auto
+            } else {
+                with_monitor(|m| m.snap.gpus.get(id - ID_GPU_AUTO - 1).and_then(|g| g.identity.clone()))
+                    .map_or(GpuChoice::Auto, |id| GpuChoice::Identity(id.unwrap_or_default()))
+            };
+            metrics::write_gpu_choice(&choice);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXIT => quit(hwnd),
